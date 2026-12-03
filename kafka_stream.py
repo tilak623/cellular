@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
-from data_loader import DEFAULT_DATA_PATH, PROJECT_ROOT, TARGET_COL, TIMESTAMP_COL
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_DATA_PATH = PROJECT_ROOT / "data" / "hetnet_traffic_hourly_1year.csv"
+TARGET_COL = "M1"
+TIMESTAMP_COL = "Timestamp"
 
 TELEMETRY_TOPIC = os.getenv("KAFKA_TELEMETRY_TOPIC", "cellular.telemetry")
 FORECAST_TOPIC = os.getenv("KAFKA_FORECAST_TOPIC", "cellular.forecasts")

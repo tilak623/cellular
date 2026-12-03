@@ -13,6 +13,8 @@ CellularForecastApp/
 ├── train_models.py           # trains/evaluates all models, writes results + exports
 ├── kafka_stream.py           # CSV telemetry producer and Kafka forecast consumer
 ├── docker-compose.yml        # local Apache Kafka broker (KRaft)
+├── Dockerfile                # Render Free image with Kafka + Streamlit
+├── start.sh                  # starts Kafka, topics, app and demo producer
 ├── tests/test_kafka_stream.py # focused streaming/forecast tests
 ├── requirements.txt          # ALL dependencies (training + dashboard)
 ├── requirements-deploy.txt   # lean dashboard-only deps (Render / cloud)
@@ -77,46 +79,25 @@ By default, the local broker is `localhost:9092`; topics are `cellular.telemetry
 non-negative demand in MB. The consumer commits offsets after publishing a forecast. Delivery is
 at-least-once, so a restart can repeat the last output record.
 
-### Connect the Render website to a managed Kafka broker
+### Kafka on Render Free
 
-The Render web service runs the Kafka consumer in a background thread within the Streamlit process;
-it does not require a separate paid worker. Kafka itself must be a managed broker reachable from
-Render. Create the `cellular.telemetry` and `cellular.forecasts` topics in the broker's console.
+The Render Free service runs a single-node Apache Kafka KRaft broker and Streamlit in the same Docker
+container. Kafka listens only on `127.0.0.1:9092`; it is not exposed publicly. On startup, the service
+creates both topics and replays 200 sample records from the included CSV. The Streamlit app starts its
+forecasting consumer automatically when the page is first opened. No external broker, paid Render
+service, or Kafka credentials are required. The web page reads forecasts directly from the Kafka
+topic and refreshes every 10 seconds.
 
-In the Render service's **Environment** settings, add:
+Deploy or sync the `render.yaml` Blueprint from the repository's `main` branch. It selects the Free
+plan and `Dockerfile`, which installs Java 17, Apache Kafka 3.9.1, and the lean Python dependencies
+(including `kafka-python`). If an existing Render service was created with the native Python runtime,
+syncing this Blueprint changes it to Docker. If the deployed service still reports `No module named
+kafka`, confirm its latest deploy uses the Dockerfile and wait for that build to finish.
 
-| Variable | Value |
-|---|---|
-| `KAFKA_CONSUMER_ENABLED` | `true` |
-| `KAFKA_BOOTSTRAP_SERVERS` | Broker host(s) and port(s), comma-separated |
-| `KAFKA_SECURITY_PROTOCOL` | `SASL_SSL` (or the protocol required by your provider) |
-| `KAFKA_SASL_MECHANISM` | `PLAIN`, `SCRAM-SHA-256`, or `SCRAM-SHA-512` as required |
-| `KAFKA_SASL_USERNAME` | Broker username/API key |
-| `KAFKA_SASL_PASSWORD` | Broker password/API secret |
-
-Keep credentials in Render environment variables; never commit them. The Blueprint declares the
-broker address and credentials as unsynced variables so they can be supplied privately. Deploy the
-branch containing these changes and use the build command `pip install -r requirements-deploy.txt`;
-that file installs `kafka-python`. If Render reports `No module named kafka`, verify the deployed
-branch/commit and build log, then trigger a fresh deploy after confirming that dependency installed.
-
-The page's **Kafka Stream** tab polls the forecast topic every 10 seconds. To test it, configure the
-same broker variables in a local PowerShell session and publish sample records:
-
-```powershell
-python -m pip install kafka-python==2.2.15
-$env:KAFKA_BOOTSTRAP_SERVERS = "your-broker-host:9092"
-$env:KAFKA_SECURITY_PROTOCOL = "SASL_SSL"
-$env:KAFKA_SASL_MECHANISM = "PLAIN"
-$env:KAFKA_SASL_USERNAME = "your-user"
-$env:KAFKA_SASL_PASSWORD = "your-secret"
-python kafka_stream.py produce --limit 200 --interval-seconds 0.1
-```
-
-Replace the example connection settings with those from your broker. For real forecasting, a network
-telemetry producer must continuously send current cell measurements in the documented event schema;
-the CSV producer is a test/replay source. The local Docker Compose broker remains for development
-only and is not started by Render.
+**Free-tier limitation:** Render can spin a Free web service down after inactivity and can restart it;
+its filesystem is ephemeral and cannot use a persistent disk. Kafka data is therefore temporary and
+is recreated/reseeded when the service starts. This setup is a free, self-contained demo using the
+included historical dataset, not a durable production broker or a live cellular-network feed.
 
 ## Methodology
 
@@ -136,20 +117,10 @@ captured by XGBoost (`lag_168`, `day_of_week`) - worth discussing in the paper. 
 
 ## Deploy on Render
 
-The full `requirements.txt` includes PyTorch and is intended for local model training. Render should
-use the lean deployment requirements, which include `kafka-python` but omit model-training libraries.
-
-1. Connect the existing GitHub repository to Render and deploy its `main` branch, or apply the
-   Blueprint in `render.yaml`.
-2. Use build command `pip install -r requirements-deploy.txt` and start command
-   `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
-3. Configure the managed broker environment variables listed in
-   [Connect the Render website to a managed Kafka broker](#connect-the-render-website-to-a-managed-kafka-broker).
-4. Ensure the broker allows connections from Render and both Kafka topics exist.
-
-The Render service consumes telemetry in a background thread and the dashboard reads forecast
-records from Kafka, so it does not depend on a Render persistent disk or an additional worker.
-Free Render services may sleep when idle; the consumer reconnects when the web service starts again.
+Apply the Blueprint in `render.yaml` to the existing repository's `main` branch. It builds the
+Dockerfile on the Free plan; the container starts the broker, creates Kafka topics, seeds telemetry,
+and serves the Streamlit app. The consumer starts automatically when the app is first opened. No
+separate worker, database, managed Kafka plan, or credentials are needed for this demo.
 
 ## Retraining after deployment
 Re-run `python train_models.py` locally, commit the updated `results/` and `exports/` to the deployed branch, and push; the app redeploys automatically.

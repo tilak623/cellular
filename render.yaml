@@ -1,22 +1,16 @@
 services:
   - type: web
     name: hetnet-traffic-forecasting
-    runtime: python
+    runtime: docker
     plan: free
-    buildCommand: pip install -r requirements-deploy.txt
-    startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
       - key: KAFKA_CONSUMER_ENABLED
         value: "true"
       - key: KAFKA_BOOTSTRAP_SERVERS
-        sync: false
+        value: 127.0.0.1:9092
       - key: KAFKA_SECURITY_PROTOCOL
-        value: SASL_SSL
-      - key: KAFKA_SASL_MECHANISM
-        value: PLAIN
-      - key: KAFKA_SASL_USERNAME
-        sync: false
-      - key: KAFKA_SASL_PASSWORD
-        sync: false
+        value: PLAINTEXT
+      - key: KAFKA_DEMO_REPLAY
+        value: "true"

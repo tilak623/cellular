@@ -236,6 +236,10 @@ def render_streaming_tab() -> None:
     st.dataframe(forecasts.tail(100), hide_index=True, use_container_width=True)
 
 
+if KAFKA_CONSUMER_ENABLED:
+    start_kafka_consumer()
+
+
 # --------------------------------------------------------------------------- #
 # Load artifacts (or explain how to create them)
 # --------------------------------------------------------------------------- #

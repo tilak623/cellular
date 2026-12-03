@@ -1,3 +1,4 @@
+import sys
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -78,6 +79,11 @@ class KafkaClientConfigTests(unittest.TestCase):
         with patch.dict("os.environ", {"KAFKA_SECURITY_PROTOCOL": "SASL_SSL"}, clear=True):
             with self.assertRaisesRegex(ValueError, "KAFKA_SASL_USERNAME"):
                 kafka_client_config("broker:9092")
+
+
+class StreamingDependencyTests(unittest.TestCase):
+    def test_streaming_module_does_not_import_training_only_sklearn(self):
+        self.assertNotIn("sklearn", sys.modules)
 
 
 if __name__ == "__main__":
