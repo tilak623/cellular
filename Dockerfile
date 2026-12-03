@@ -21,7 +21,8 @@ RUN chmod +x /app/start.sh
 
 ENV KAFKA_HOME=/opt/kafka \
     KAFKA_HEAP_OPTS="-Xms32m -Xmx128m" \
-    JAVA_TOOL_OPTIONS="-XX:MaxMetaspaceSize=80m -XX:ReservedCodeCacheSize=32m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -Xss512k" \
+    KAFKA_JVM_PERFORMANCE_OPTS="-server -XX:+UseSerialGC -Djava.awt.headless=true" \
+    JAVA_TOOL_OPTIONS="-XX:MaxMetaspaceSize=80m -XX:ReservedCodeCacheSize=32m -XX:ActiveProcessorCount=1 -Xss512k" \
     KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 \
     KAFKA_SECURITY_PROTOCOL=PLAINTEXT \
     KAFKA_CONSUMER_ENABLED=true \
