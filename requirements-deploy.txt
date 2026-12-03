@@ -1,7 +1,9 @@
-# Lean dependencies for the dashboard only (Render / cloud hosting).
-# The dashboard just reads results/*.csv, so no ML libraries are needed.
+# Lean dependencies for the dashboard and Kafka streaming scripts (Render / cloud hosting).
+# Model training libraries are omitted.
 streamlit==1.40.2
 pandas==2.2.3
 numpy==1.26.4
+# pyarrow pinned: unpinned installs the newest build, which can fail to import against numpy 1.26
 pyarrow==17.0.0
 plotly==5.24.1
+kafka-python==2.2.15

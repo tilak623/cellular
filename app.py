@@ -29,6 +29,7 @@ BENCHMARK_CSV = RESULTS_DIR / "model_benchmark_results.csv"
 PREDICTIONS_CSV = RESULTS_DIR / "test_predictions.csv"
 PLOT_PNG = RESULTS_DIR / "actual_vs_predicted_72h.png"
 METADATA_JSON = RESULTS_DIR / "run_metadata.json"
+STREAM_FORECASTS_CSV = RESULTS_DIR / "kafka_forecasts.csv"
 
 TARGET_LABEL = "M1 (macro base station)"
 COLORS = {"Actual": "#000000", "SARIMA": "#1f77b4", "XGBoost": "#2ca02c", "LSTM": "#d62728"}
@@ -100,15 +101,74 @@ def default_window_start(index: pd.DatetimeIndex, horizon: int) -> int:
     return 0
 
 
+@st.cache_data(show_spinner=False)
+def load_stream_forecasts(path: str, mtime: float) -> pd.DataFrame:
+    """Load the consumer's local forecast snapshot; mtime refreshes the cache."""
+    df = pd.read_csv(path, parse_dates=["observed_timestamp", "forecast_timestamp"])
+    return df.sort_values("forecast_timestamp")
+
+
+def render_streaming_tab() -> None:
+    st.subheader("Kafka demand stream")
+    st.caption(
+        "Telemetry is published to Kafka and consumed by the forecasting worker. "
+        "Refresh this view to load the latest local forecast snapshot."
+    )
+    st.button("Refresh stream snapshot", key="refresh_kafka_stream")
+    if not STREAM_FORECASTS_CSV.is_file():
+        st.info("No Kafka forecasts have been consumed yet.")
+        st.code(
+            "docker compose up -d kafka\n"
+            "# Terminal 1\n"
+            "python kafka_stream.py consume\n"
+            "# Terminal 2\n"
+            "python kafka_stream.py produce --limit 24 --interval-seconds 0.1",
+            language="powershell",
+        )
+        return
+
+    forecasts = load_stream_forecasts(
+        str(STREAM_FORECASTS_CSV), STREAM_FORECASTS_CSV.stat().st_mtime
+    )
+    if forecasts.empty:
+        st.info("The Kafka forecast snapshot is empty.")
+        return
+
+    latest = forecasts.iloc[-1]
+    metric, observed = st.columns(2)
+    metric.metric("Next-hour demand forecast", f"{latest['forecast_demand_mb']:.2f} MB")
+    observed.metric("Most recent observed demand", f"{latest['observed_demand_mb']:.2f} MB")
+    st.caption(
+        f"Cell {latest['cell_id']} · target {latest['forecast_timestamp']} · "
+        f"method: {latest['forecast_method']}"
+    )
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=forecasts["observed_timestamp"], y=forecasts["observed_demand_mb"],
+        mode="lines", name="Observed demand",
+    ))
+    fig.add_trace(go.Scatter(
+        x=forecasts["forecast_timestamp"], y=forecasts["forecast_demand_mb"],
+        mode="lines", name="Next-hour forecast", line=dict(dash="dash"),
+    ))
+    fig.update_layout(
+        title="Observed and forecast cellular demand",
+        xaxis_title="Timestamp", yaxis_title="Demand (MB)",
+        hovermode="x unified", template="plotly_white", height=420,
+    )
+    st.plotly_chart(fig, use_container_width=True, key="kafka_stream_forecasts")
+    st.dataframe(forecasts.tail(100), hide_index=True, use_container_width=True)
+
+
 # --------------------------------------------------------------------------- #
 # Load artifacts (or explain how to create them)
 # --------------------------------------------------------------------------- #
 if not (PREDICTIONS_CSV.is_file() and BENCHMARK_CSV.is_file()):
     st.title("📡 Cellular Network Traffic Forecasting")
-    st.error("Benchmark artifacts not found in `results/`. Train the models first:")
+    st.warning("Offline benchmark artifacts are not present in `results/`.")
     st.code("python train_models.py", language="bash")
-    st.caption("This creates results/test_predictions.csv and results/model_benchmark_results.csv. "
-               "Then reload this page.")
+    render_streaming_tab()
     st.stop()
 
 preds = load_predictions(str(PREDICTIONS_CSV), PREDICTIONS_CSV.stat().st_mtime)
@@ -174,13 +234,19 @@ c3.metric("MAE (MB)", f"{best['MAE_window']:.1f}")
 c4.metric("Horizon", f"{horizon} h")
 
 all_tabs = st.tabs(
-    ["📈 Overview"]
+    ["📡 Kafka Stream", "📈 Overview"]
     + [f"{MODEL_ICONS.get(m, '🔹')} {m}" for m in model_names]
     + ["🏁 Benchmark", "ℹ️ About"]
 )
-tab_forecast = all_tabs[0]
-model_tabs = dict(zip(model_names, all_tabs[1:1 + len(model_names)]))
+tab_stream, tab_forecast = all_tabs[0], all_tabs[1]
+model_tabs = dict(zip(model_names, all_tabs[2:2 + len(model_names)]))
 tab_benchmark, tab_about = all_tabs[-2], all_tabs[-1]
+
+# --------------------------------------------------------------------------- #
+# Kafka stream tab
+# --------------------------------------------------------------------------- #
+with tab_stream:
+    render_streaming_tab()
 
 # --------------------------------------------------------------------------- #
 # Overview tab - all models together

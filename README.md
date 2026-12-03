@@ -1,7 +1,8 @@
 # Comparative Performance Analysis of Time-Series and Machine Learning Models for Cellular Network Data Traffic Forecasting
 
-Benchmarks **SARIMA** (statsmodels), **XGBoost** and an **LSTM** (PyTorch) on hourly macro-cell traffic (`M1`) from
-`hetnet_traffic_hourly_1year.csv` (8,760 rows, 2024), with an interactive **Streamlit + Plotly** dashboard.
+Forecasts cellular demand from hourly macro-cell traffic (`M1`) in
+`hetnet_traffic_hourly_1year.csv` (8,760 rows, 2024) with **Apache Kafka** streaming,
+an interactive **Streamlit + Plotly** dashboard, and offline **SARIMA**, **XGBoost** and **LSTM** benchmarks.
 
 ## Project structure
 
@@ -10,6 +11,9 @@ CellularForecastApp/
 ├── app.py                    # entry point: launches the Streamlit dashboard (reads results/)
 ├── data_loader.py            # loading, split, lag features, LSTM windows + scaling
 ├── train_models.py           # trains/evaluates all models, writes results + exports
+├── kafka_stream.py           # CSV telemetry producer and Kafka forecast consumer
+├── docker-compose.yml        # local Apache Kafka broker (KRaft)
+├── tests/test_kafka_stream.py # focused streaming/forecast tests
 ├── requirements.txt          # ALL dependencies (training + dashboard)
 ├── requirements-deploy.txt   # lean dashboard-only deps (Render / cloud)
 ├── render.yaml               # Render blueprint
@@ -24,7 +28,8 @@ CellularForecastApp/
 ```bash
 cd CellularForecastApp
 python -m venv .venv
-source .venv/bin/activate            # Windows: .venv\Scripts\activate
+source .venv/bin/activate            # Linux/macOS
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
 python data_loader.py                # optional: sanity-check the pipeline
@@ -37,9 +42,48 @@ Useful flags: `--epochs 30`, `--skip-sarima`, `--skip-xgboost`, `--skip-lstm`, `
 
 ## Dashboard tabs
 
-`Overview` (all models overlaid, live summary table) · `SARIMA` · `XGBoost` · `LSTM` (per-model KPIs, forecast, residuals,
-predicted-vs-actual scatter, residual histogram, MAE by hour and weekday, hyperparameters) · `Benchmark` · `About`.
+`Kafka Stream` (consumed live forecasts) · `Overview` (all benchmark models overlaid) · `SARIMA` · `XGBoost` ·
+`LSTM` (per-model KPIs, forecast, residuals, predicted-vs-actual scatter, residual histogram, MAE by hour and weekday,
+hyperparameters) · `Benchmark` · `About`.
 The sidebar sliders (horizon 24-168 h, window start) apply to every tab.
+
+## Apache Kafka streaming
+
+The local streaming pipeline simulates live network telemetry by publishing timestamped `M1` demand
+records from the CSV to Kafka. A consumer forecasts the next hour using a seasonal-naive baseline
+(same hour last week, then same hour yesterday, then the latest observation), publishes each result
+to `cellular.forecasts`, and appends a local snapshot to `results/kafka_forecasts.csv` for the
+Streamlit **Kafka Stream** tab. This provides a real Kafka ingestion/processing/output path; the
+seasonal-naive stream forecast is separate from the SARIMA/XGBoost/LSTM benchmark.
+
+Requirements: Docker Desktop with Docker Compose, and the project's Python dependencies.
+
+```powershell
+# Start the local Apache Kafka broker
+docker compose up -d kafka
+
+# Terminal 1: start the forecast consumer
+python kafka_stream.py consume
+
+# Terminal 2: replay 24 source records as a short stream
+python kafka_stream.py produce --limit 24 --interval-seconds 0.1
+
+# Run the focused tests
+python -m unittest discover -s tests
+```
+
+By default, the broker is `localhost:9092`; producer and consumer topics are
+`cellular.telemetry` and `cellular.forecasts`. Configure `KAFKA_BOOTSTRAP_SERVERS`,
+`KAFKA_TELEMETRY_TOPIC`, and `KAFKA_FORECAST_TOPIC` to override these defaults. Producer events
+include a schema version, event ID, cell ID, timestamp, and non-negative demand in MB. The consumer
+uses manual offset commits after its forecast is acknowledged and saved; processing is at-least-once,
+so a restart can repeat the last output record. The local CSV snapshot is ignored by Git.
+
+The Streamlit app can display the Kafka stream without offline benchmark files. Run the producer and
+consumer locally to populate its stream tab. The Render deployment can host the dashboard, but cannot
+connect to a broker running on your computer. The included Render blueprint does not provision a
+broker or shared storage; cloud streaming additionally needs a reachable broker, its authentication
+settings if required, and a shared forecast store or a dashboard Kafka reader.
 
 ## Methodology
 
