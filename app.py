@@ -153,7 +153,7 @@ def render_streaming_tab() -> None:
     if KAFKA_CONSUMER_ENABLED:
         consumer_status = start_kafka_consumer()
         if consumer_status["state"] == "connected":
-            st.success("Connected to Kafka; waiting for telemetry.")
+            st.success("Connected to Kafka.")
         elif consumer_status["state"] == "retrying":
             st.error(
                 f"Kafka connection/consumer failed ({consumer_status['error']}). "
