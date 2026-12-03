@@ -13,8 +13,11 @@ Run locally (either way opens http://localhost:8501):
 from __future__ import annotations
 
 import json
+import logging
+import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +32,10 @@ BENCHMARK_CSV = RESULTS_DIR / "model_benchmark_results.csv"
 PREDICTIONS_CSV = RESULTS_DIR / "test_predictions.csv"
 PLOT_PNG = RESULTS_DIR / "actual_vs_predicted_72h.png"
 METADATA_JSON = RESULTS_DIR / "run_metadata.json"
-STREAM_FORECASTS_CSV = RESULTS_DIR / "kafka_forecasts.csv"
+STREAM_FORECASTS_CSV = Path(
+    os.getenv("KAFKA_FORECAST_PATH", str(RESULTS_DIR / "kafka_forecasts.csv"))
+)
+KAFKA_CONSUMER_ENABLED = os.getenv("KAFKA_CONSUMER_ENABLED", "false").lower() == "true"
 
 TARGET_LABEL = "M1 (macro base station)"
 COLORS = {"Actual": "#000000", "SARIMA": "#1f77b4", "XGBoost": "#2ca02c", "LSTM": "#d62728"}
@@ -108,28 +114,97 @@ def load_stream_forecasts(path: str, mtime: float) -> pd.DataFrame:
     return df.sort_values("forecast_timestamp")
 
 
+@st.cache_resource(show_spinner=False)
+def start_kafka_consumer() -> dict:
+    """Run one retrying Kafka consumer in this Streamlit process."""
+    from kafka_stream import consume_forever
+
+    status = {"state": "starting", "error": None}
+
+    def report_status(state: str, error: str | None) -> None:
+        status["state"] = state
+        status["error"] = error
+
+    thread = threading.Thread(
+        target=consume_forever,
+        kwargs={
+            "bootstrap_servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+            "telemetry_topic": os.getenv("KAFKA_TELEMETRY_TOPIC", "cellular.telemetry"),
+            "forecast_topic": os.getenv("KAFKA_FORECAST_TOPIC", "cellular.forecasts"),
+            "group_id": os.getenv("KAFKA_CONSUMER_GROUP", "cellular-forecast-web"),
+            "output_path": STREAM_FORECASTS_CSV,
+            "status_callback": report_status,
+        },
+        daemon=True,
+        name="cellular-kafka-consumer",
+    )
+    thread.start()
+    return status
+
+
+@st.fragment(run_every=10)
 def render_streaming_tab() -> None:
     st.subheader("Kafka demand stream")
     st.caption(
-        "Telemetry is published to Kafka and consumed by the forecasting worker. "
-        "Refresh this view to load the latest local forecast snapshot."
+        "Telemetry is consumed from Kafka by a background thread in this web service. "
+        "This view refreshes automatically every 10 seconds."
     )
-    st.button("Refresh stream snapshot", key="refresh_kafka_stream")
-    if not STREAM_FORECASTS_CSV.is_file():
-        st.info("No Kafka forecasts have been consumed yet.")
-        st.code(
-            "docker compose up -d kafka\n"
-            "# Terminal 1\n"
-            "python kafka_stream.py consume\n"
-            "# Terminal 2\n"
-            "python kafka_stream.py produce --limit 24 --interval-seconds 0.1",
-            language="powershell",
-        )
-        return
 
-    forecasts = load_stream_forecasts(
-        str(STREAM_FORECASTS_CSV), STREAM_FORECASTS_CSV.stat().st_mtime
-    )
+    if KAFKA_CONSUMER_ENABLED:
+        consumer_status = start_kafka_consumer()
+        if consumer_status["state"] == "connected":
+            st.success("Connected to Kafka; waiting for telemetry.")
+        elif consumer_status["state"] == "retrying":
+            st.error(
+                f"Kafka connection/consumer failed ({consumer_status['error']}). "
+                "Check the Render service logs and Kafka environment variables."
+            )
+            return
+        else:
+            st.info("Connecting to the configured Kafka broker...")
+            return
+    else:
+        st.info("Kafka consumption is disabled. Set KAFKA_CONSUMER_ENABLED=true to enable it.")
+
+    if KAFKA_CONSUMER_ENABLED:
+        from kafka_stream import fetch_latest_forecasts
+
+        try:
+            forecasts = pd.DataFrame(fetch_latest_forecasts(
+                os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+                os.getenv("KAFKA_FORECAST_TOPIC", "cellular.forecasts"),
+            ))
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Could not read forecasts from Kafka.")
+            st.error(
+                f"Could not read Kafka forecasts ({type(exc).__name__}). "
+                "Check the Render service logs and Kafka settings."
+            )
+            return
+        if forecasts.empty:
+            st.info("No forecasts are in Kafka yet. Ensure a producer is sending telemetry.")
+            st.code(
+                "python -m pip install kafka-python==2.2.15\n"
+                "python kafka_stream.py produce --limit 200 --interval-seconds 0.1",
+                language="powershell",
+            )
+            return
+        forecasts["observed_timestamp"] = pd.to_datetime(forecasts["observed_timestamp"])
+        forecasts["forecast_timestamp"] = pd.to_datetime(forecasts["forecast_timestamp"])
+        forecasts = forecasts.sort_values("forecast_timestamp")
+    else:
+        if not STREAM_FORECASTS_CSV.is_file():
+            st.info("No local Kafka forecasts have been consumed yet.")
+            st.code(
+                "docker compose up -d kafka\n"
+                "# Terminal 1: python kafka_stream.py consume\n"
+                "# Terminal 2: python kafka_stream.py produce --limit 200 --interval-seconds 0.1",
+                language="powershell",
+            )
+            return
+        forecasts = load_stream_forecasts(
+            str(STREAM_FORECASTS_CSV), STREAM_FORECASTS_CSV.stat().st_mtime
+        )
     if forecasts.empty:
         st.info("The Kafka forecast snapshot is empty.")
         return

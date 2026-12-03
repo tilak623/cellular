@@ -1,7 +1,13 @@
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
-from kafka_stream import _telemetry_message, _validate_telemetry, forecast_next_hour
+from kafka_stream import (
+    _telemetry_message,
+    _validate_telemetry,
+    forecast_next_hour,
+    kafka_client_config,
+)
 
 
 class ForecastNextHourTests(unittest.TestCase):
@@ -49,6 +55,29 @@ class TelemetrySchemaTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Unsupported telemetry schema version"):
             _validate_telemetry(event)
+
+
+class KafkaClientConfigTests(unittest.TestCase):
+    def test_builds_tls_sasl_settings_from_environment(self):
+        variables = {
+            "KAFKA_SECURITY_PROTOCOL": "SASL_SSL",
+            "KAFKA_SASL_MECHANISM": "SCRAM-SHA-512",
+            "KAFKA_SASL_USERNAME": "test-user",
+            "KAFKA_SASL_PASSWORD": "test-password",
+        }
+        with patch.dict("os.environ", variables, clear=True):
+            config = kafka_client_config("broker-a:9092, broker-b:9092")
+
+        self.assertEqual(config["bootstrap_servers"], ["broker-a:9092", "broker-b:9092"])
+        self.assertEqual(config["security_protocol"], "SASL_SSL")
+        self.assertEqual(config["sasl_mechanism"], "SCRAM-SHA-512")
+        self.assertEqual(config["sasl_plain_username"], "test-user")
+        self.assertEqual(config["sasl_plain_password"], "test-password")
+
+    def test_rejects_sasl_without_credentials(self):
+        with patch.dict("os.environ", {"KAFKA_SECURITY_PROTOCOL": "SASL_SSL"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "KAFKA_SASL_USERNAME"):
+                kafka_client_config("broker:9092")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Callable, Dict, Mapping, Optional, Tuple
 
 from data_loader import DEFAULT_DATA_PATH, PROJECT_ROOT, TARGET_COL, TIMESTAMP_COL
 
@@ -20,9 +20,45 @@ TELEMETRY_TOPIC = os.getenv("KAFKA_TELEMETRY_TOPIC", "cellular.telemetry")
 FORECAST_TOPIC = os.getenv("KAFKA_FORECAST_TOPIC", "cellular.forecasts")
 DEFAULT_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 DEFAULT_FORECAST_PATH = PROJECT_ROOT / "results" / "kafka_forecasts.csv"
+DEFAULT_SECURITY_PROTOCOL = "PLAINTEXT"
+DEFAULT_SASL_MECHANISM = "PLAIN"
 logger = logging.getLogger("kafka_stream")
 
 History = Dict[datetime, float]
+StatusCallback = Callable[[str, Optional[str]], None]
+
+
+def kafka_client_config(bootstrap_servers: Optional[str] = None) -> dict:
+    """Build Kafka client settings from environment variables without logging secrets."""
+    servers = bootstrap_servers or DEFAULT_BOOTSTRAP_SERVERS
+    brokers = [server.strip() for server in servers.split(",") if server.strip()]
+    if not brokers:
+        raise ValueError("KAFKA_BOOTSTRAP_SERVERS must contain at least one broker.")
+
+    security_protocol = os.getenv("KAFKA_SECURITY_PROTOCOL", DEFAULT_SECURITY_PROTOCOL).upper()
+    if security_protocol not in {"PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"}:
+        raise ValueError(f"Unsupported Kafka security protocol: {security_protocol}")
+
+    config = {
+        "bootstrap_servers": brokers,
+        "security_protocol": security_protocol,
+    }
+    uses_sasl = security_protocol.startswith("SASL_")
+    username = os.getenv("KAFKA_SASL_USERNAME")
+    password = os.getenv("KAFKA_SASL_PASSWORD")
+    if uses_sasl:
+        if not username or not password:
+            raise ValueError(
+                "KAFKA_SASL_USERNAME and KAFKA_SASL_PASSWORD are required for SASL."
+            )
+        config.update({
+            "sasl_mechanism": os.getenv("KAFKA_SASL_MECHANISM", DEFAULT_SASL_MECHANISM).upper(),
+            "sasl_plain_username": username,
+            "sasl_plain_password": password,
+        })
+    elif username or password:
+        raise ValueError("SASL credentials require KAFKA_SECURITY_PROTOCOL to use SASL.")
+    return config
 
 
 def forecast_next_hour(history: Mapping[datetime, float], observed_at: datetime) -> Tuple[float, str]:
@@ -91,7 +127,7 @@ def produce_csv(
     from kafka import KafkaProducer
 
     producer = KafkaProducer(
-        bootstrap_servers=bootstrap_servers.split(","),
+        **kafka_client_config(bootstrap_servers),
         key_serializer=lambda key: key.encode("utf-8"),
         value_serializer=lambda value: json.dumps(value, allow_nan=False).encode("utf-8"),
         acks="all",
@@ -140,33 +176,86 @@ def _append_forecast(path: Path, forecast: dict) -> None:
         writer.writerow({field: forecast[field] for field in fields})
 
 
+def fetch_latest_forecasts(
+    bootstrap_servers: str,
+    topic: str,
+    limit_per_partition: int = 100,
+) -> list[dict]:
+    """Read recent forecast events directly from Kafka for a stateless dashboard."""
+    if limit_per_partition <= 0:
+        raise ValueError("limit_per_partition must be greater than zero.")
+
+    from kafka import KafkaConsumer, TopicPartition
+
+    consumer = KafkaConsumer(
+        **kafka_client_config(bootstrap_servers),
+        group_id=None,
+        enable_auto_commit=False,
+        value_deserializer=lambda raw: json.loads(raw.decode("utf-8")),
+    )
+    try:
+        partition_ids = consumer.partitions_for_topic(topic)
+        if not partition_ids:
+            return []
+
+        partitions = [TopicPartition(topic, partition) for partition in partition_ids]
+        consumer.assign(partitions)
+        beginning_offsets = consumer.beginning_offsets(partitions)
+        end_offsets = consumer.end_offsets(partitions)
+        expected_records = 0
+        for partition in partitions:
+            start_offset = max(
+                beginning_offsets[partition],
+                end_offsets[partition] - limit_per_partition,
+            )
+            expected_records += end_offsets[partition] - start_offset
+            consumer.seek(partition, start_offset)
+
+        forecasts = []
+        deadline = time.monotonic() + 5.0
+        while len(forecasts) < expected_records and time.monotonic() < deadline:
+            batches = consumer.poll(timeout_ms=250, max_records=max(1, expected_records - len(forecasts)))
+            for partition, messages in batches.items():
+                for message in messages:
+                    if message.offset < end_offsets[partition]:
+                        forecasts.append(message.value)
+        return sorted(forecasts, key=lambda event: event["forecast_timestamp"])
+    finally:
+        consumer.close()
+
+
 def consume_telemetry(
     bootstrap_servers: str,
     telemetry_topic: str,
     forecast_topic: str,
     group_id: str,
     output_path: Path,
+    status_callback: Optional[StatusCallback] = None,
 ) -> None:
     """Consume telemetry, publish one-step forecasts, and save a dashboard snapshot."""
     from kafka import KafkaConsumer, KafkaProducer
 
     consumer = KafkaConsumer(
         telemetry_topic,
-        bootstrap_servers=bootstrap_servers.split(","),
+        **kafka_client_config(bootstrap_servers),
         group_id=group_id,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
         value_deserializer=lambda raw: json.loads(raw.decode("utf-8")),
     )
-    producer = KafkaProducer(
-        bootstrap_servers=bootstrap_servers.split(","),
-        key_serializer=lambda key: key.encode("utf-8"),
-        value_serializer=lambda value: json.dumps(value, allow_nan=False).encode("utf-8"),
-        acks="all",
-        retries=5,
-    )
-    histories: Dict[str, History] = defaultdict(dict)
+    producer = None
     try:
+        producer = KafkaProducer(
+            **kafka_client_config(bootstrap_servers),
+            key_serializer=lambda key: key.encode("utf-8"),
+            value_serializer=lambda value: json.dumps(value, allow_nan=False).encode("utf-8"),
+            acks="all",
+            retries=5,
+        )
+        if status_callback:
+            status_callback("connected", None)
+
+        histories: Dict[str, History] = defaultdict(dict)
         for message in consumer:
             cell_id, observed_at, demand_mb = _validate_telemetry(message.value)
             history = histories[cell_id]
@@ -194,9 +283,42 @@ def consume_telemetry(
                 cell_id, forecast_mb, forecast["forecast_timestamp"], method,
             )
     finally:
-        producer.flush(timeout=30)
-        producer.close(timeout=30)
+        if producer is not None:
+            producer.flush(timeout=30)
+            producer.close(timeout=30)
         consumer.close()
+
+
+def consume_forever(
+    bootstrap_servers: str,
+    telemetry_topic: str,
+    forecast_topic: str,
+    group_id: str,
+    output_path: Path,
+    status_callback: Optional[StatusCallback] = None,
+    retry_delay_seconds: float = 10.0,
+) -> None:
+    """Keep the web process's consumer alive and retry broker connection failures."""
+    if retry_delay_seconds <= 0:
+        raise ValueError("retry_delay_seconds must be greater than zero.")
+
+    while True:
+        try:
+            if status_callback:
+                status_callback("connecting", None)
+            consume_telemetry(
+                bootstrap_servers,
+                telemetry_topic,
+                forecast_topic,
+                group_id,
+                output_path,
+                status_callback,
+            )
+        except Exception as exc:
+            logger.exception("Kafka consumer stopped; retrying in %.1f seconds.", retry_delay_seconds)
+            if status_callback:
+                status_callback("retrying", type(exc).__name__)
+            time.sleep(retry_delay_seconds)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:

@@ -49,12 +49,12 @@ The sidebar sliders (horizon 24-168 h, window start) apply to every tab.
 
 ## Apache Kafka streaming
 
-The local streaming pipeline simulates live network telemetry by publishing timestamped `M1` demand
-records from the CSV to Kafka. A consumer forecasts the next hour using a seasonal-naive baseline
-(same hour last week, then same hour yesterday, then the latest observation), publishes each result
-to `cellular.forecasts`, and appends a local snapshot to `results/kafka_forecasts.csv` for the
-Streamlit **Kafka Stream** tab. This provides a real Kafka ingestion/processing/output path; the
-seasonal-naive stream forecast is separate from the SARIMA/XGBoost/LSTM benchmark.
+The streaming pipeline publishes timestamped `M1` demand records to Kafka. A consumer forecasts the
+next hour using a seasonal-naive baseline (same hour last week, then same hour yesterday, then the
+latest observation) and publishes each result to `cellular.forecasts`. The Streamlit **Kafka Stream**
+tab reads the forecast topic directly, so it works across restarts without relying on Render's
+ephemeral local filesystem. This stream forecast is separate from the offline SARIMA/XGBoost/LSTM
+benchmark.
 
 Requirements: Docker Desktop with Docker Compose, and the project's Python dependencies.
 
@@ -72,18 +72,51 @@ python kafka_stream.py produce --limit 24 --interval-seconds 0.1
 python -m unittest discover -s tests
 ```
 
-By default, the broker is `localhost:9092`; producer and consumer topics are
-`cellular.telemetry` and `cellular.forecasts`. Configure `KAFKA_BOOTSTRAP_SERVERS`,
-`KAFKA_TELEMETRY_TOPIC`, and `KAFKA_FORECAST_TOPIC` to override these defaults. Producer events
-include a schema version, event ID, cell ID, timestamp, and non-negative demand in MB. The consumer
-uses manual offset commits after its forecast is acknowledged and saved; processing is at-least-once,
-so a restart can repeat the last output record. The local CSV snapshot is ignored by Git.
+By default, the local broker is `localhost:9092`; topics are `cellular.telemetry` and
+`cellular.forecasts`. Producer events include a schema version, event ID, cell ID, timestamp, and
+non-negative demand in MB. The consumer commits offsets after publishing a forecast. Delivery is
+at-least-once, so a restart can repeat the last output record.
 
-The Streamlit app can display the Kafka stream without offline benchmark files. Run the producer and
-consumer locally to populate its stream tab. The Render deployment can host the dashboard, but cannot
-connect to a broker running on your computer. The included Render blueprint does not provision a
-broker or shared storage; cloud streaming additionally needs a reachable broker, its authentication
-settings if required, and a shared forecast store or a dashboard Kafka reader.
+### Connect the Render website to a managed Kafka broker
+
+The Render web service runs the Kafka consumer in a background thread within the Streamlit process;
+it does not require a separate paid worker. Kafka itself must be a managed broker reachable from
+Render. Create the `cellular.telemetry` and `cellular.forecasts` topics in the broker's console.
+
+In the Render service's **Environment** settings, add:
+
+| Variable | Value |
+|---|---|
+| `KAFKA_CONSUMER_ENABLED` | `true` |
+| `KAFKA_BOOTSTRAP_SERVERS` | Broker host(s) and port(s), comma-separated |
+| `KAFKA_SECURITY_PROTOCOL` | `SASL_SSL` (or the protocol required by your provider) |
+| `KAFKA_SASL_MECHANISM` | `PLAIN`, `SCRAM-SHA-256`, or `SCRAM-SHA-512` as required |
+| `KAFKA_SASL_USERNAME` | Broker username/API key |
+| `KAFKA_SASL_PASSWORD` | Broker password/API secret |
+
+Keep credentials in Render environment variables; never commit them. The Blueprint declares the
+broker address and credentials as unsynced variables so they can be supplied privately. Deploy the
+branch containing these changes and use the build command `pip install -r requirements-deploy.txt`;
+that file installs `kafka-python`. If Render reports `No module named kafka`, verify the deployed
+branch/commit and build log, then trigger a fresh deploy after confirming that dependency installed.
+
+The page's **Kafka Stream** tab polls the forecast topic every 10 seconds. To test it, configure the
+same broker variables in a local PowerShell session and publish sample records:
+
+```powershell
+python -m pip install kafka-python==2.2.15
+$env:KAFKA_BOOTSTRAP_SERVERS = "your-broker-host:9092"
+$env:KAFKA_SECURITY_PROTOCOL = "SASL_SSL"
+$env:KAFKA_SASL_MECHANISM = "PLAIN"
+$env:KAFKA_SASL_USERNAME = "your-user"
+$env:KAFKA_SASL_PASSWORD = "your-secret"
+python kafka_stream.py produce --limit 200 --interval-seconds 0.1
+```
+
+Replace the example connection settings with those from your broker. For real forecasting, a network
+telemetry producer must continuously send current cell measurements in the documented event schema;
+the CSV producer is a test/replay source. The local Docker Compose broker remains for development
+only and is not started by Render.
 
 ## Methodology
 
@@ -101,39 +134,22 @@ comparison is like-for-like. Seasonal period 24 captures the daily cycle; the st
 captured by XGBoost (`lag_168`, `day_of_week`) - worth discussing in the paper. Run-to-run results vary slightly
 (LSTM especially); report the seed and `results/run_metadata.json`.
 
-## Deploy (public access)
+## Deploy on Render
 
-Both platforms only need the dashboard, which reads `results/*.csv`. The full `requirements.txt` includes PyTorch,
-which is too heavy for free cloud builds, so deploy from a branch that uses the lean dependency file.
+The full `requirements.txt` includes PyTorch and is intended for local model training. Render should
+use the lean deployment requirements, which include `kafka-python` but omit model-training libraries.
 
-**Prepare (once):**
-```bash
-python train_models.py                       # make sure results/ is populated
-git init && git add . && git commit -m "Traffic forecasting benchmark"
-git branch -M main
-git remote add origin https://github.com/<you>/cellular-forecast-app.git
-git push -u origin main
+1. Connect the existing GitHub repository to Render and deploy its `main` branch, or apply the
+   Blueprint in `render.yaml`.
+2. Use build command `pip install -r requirements-deploy.txt` and start command
+   `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
+3. Configure the managed broker environment variables listed in
+   [Connect the Render website to a managed Kafka broker](#connect-the-render-website-to-a-managed-kafka-broker).
+4. Ensure the broker allows connections from Render and both Kafka topics exist.
 
-git checkout -b deploy
-cp requirements-deploy.txt requirements.txt  # lean deps for the cloud
-git commit -am "Use lean requirements for deployment"
-git push -u origin deploy
-git checkout main                            # keep working with the full requirements on main
-```
-
-### Streamlit Community Cloud
-1. Open https://share.streamlit.io and sign in with GitHub, then **Create app**.
-2. Repository: `<you>/cellular-forecast-app`, branch: `deploy`, main file path: `app.py`.
-3. **Advanced settings** -> Python 3.11 -> **Deploy**. You get a public `https://<name>.streamlit.app` URL.
-
-### Render
-1. Open https://dashboard.render.com -> **New +** -> **Web Service** -> connect the repo, branch `deploy`.
-2. Runtime: Python 3. Build command: `pip install -r requirements.txt`.
-3. Start command: `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
-4. Environment variable: `PYTHON_VERSION=3.11.9`. Pick the Free plan -> **Create Web Service**.
-   (Alternatively **New + -> Blueprint** with `render.yaml` on the `main` branch; it installs `requirements-deploy.txt`.)
-
-The free Render plan sleeps when idle, so the first request after a pause can take about a minute.
+The Render service consumes telemetry in a background thread and the dashboard reads forecast
+records from Kafka, so it does not depend on a Render persistent disk or an additional worker.
+Free Render services may sleep when idle; the consumer reconnects when the web service starts again.
 
 ## Retraining after deployment
 Re-run `python train_models.py` locally, commit the updated `results/` and `exports/` to the deployed branch, and push; the app redeploys automatically.
