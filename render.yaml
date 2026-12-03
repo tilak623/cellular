@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: hetnet-traffic-forecasting
+    name: cellular-forecast-app
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile

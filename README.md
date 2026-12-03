@@ -88,11 +88,11 @@ forecasting consumer automatically when the page is first opened. No external br
 service, or Kafka credentials are required. The web page reads forecasts directly from the Kafka
 topic and refreshes every 10 seconds.
 
-Deploy or sync the `render.yaml` Blueprint from the repository's `main` branch. It selects the Free
-plan and `Dockerfile`, which installs Java 17, Apache Kafka 3.9.1, and the lean Python dependencies
-(including `kafka-python`). If an existing Render service was created with the native Python runtime,
-syncing this Blueprint changes it to Docker. If the deployed service still reports `No module named
-kafka`, confirm its latest deploy uses the Dockerfile and wait for that build to finish.
+Sync the `render.yaml` Blueprint from the repository's `main` branch. Its service name matches the
+existing Render service (`cellular-forecast-app`), so the sync updates that service instead of creating
+a second one. It selects the Free plan and `Dockerfile`, which installs Java 17, Apache Kafka 3.9.1,
+and the lean Python dependencies (including `kafka-python`). If the deployed service still reports
+`No module named kafka`, confirm its latest deploy uses the Dockerfile and wait for that build to finish.
 
 **Free-tier limitation:** Render can spin a Free web service down after inactivity and can restart it;
 its filesystem is ephemeral and cannot use a persistent disk. Kafka data is therefore temporary and
